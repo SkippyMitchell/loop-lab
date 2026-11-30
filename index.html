@@ -66,7 +66,7 @@
 'use strict';
 // Bump this with every update. On launch Loop Lab fetches a fresh copy of itself, skipping
 // Safari's cache, and reloads if the version differs, so you always get the newest one.
-const APP_VERSION = '2026-11-23b';
+const APP_VERSION = '2026-11-29a';
 document.getElementById('ver').textContent = 'Version ' + APP_VERSION;
 (async () => {
   try {
@@ -103,7 +103,7 @@ const S = {
   tracks: Array(8).fill(null),          // 8 loop slots: {buf, bars, vol, muted, src, g}
   playing: false, recording: false, capturing: false,
   rate: 1.1, confirm: null, confirmT: 0, taps: [], editStep: 1, audioMode: 'playback',
-  voiceEngine: 'espeak', vPitch: 50, duck: true, esVoice: '', loopOffset: null, micLoop: null, wrap: false, verb: 1, speechVol: 1, uiVol: 1, qs: 0
+  voiceEngine: 'espeak', vPitch: 50, duck: true, esVoice: '', loopOffset: null, micLoop: null, wrap: false, verb: 1, speechVol: 1, uiVol: 1, qs: 0, micReady: true, preRec: false
 };
 let started = false;
 
@@ -118,7 +118,9 @@ function initAudio() {
 }
 // Keep iOS in one steady audio mode ("playback") so speech and sounds share it
 // instead of fighting. Recording switches to "play-and-record" only while you hold.
-function setSession(type) { try { if (navigator.audioSession && navigator.audioSession.type !== type) navigator.audioSession.type = type; } catch (e) {} }
+function setSession(type) {
+  if (S.micReady && micStream && type !== 'play-and-record') type = 'play-and-record';   // a ready mic needs recording mode
+  try { if (navigator.audioSession && navigator.audioSession.type !== type) navigator.audioSession.type = type; } catch (e) {} }
 const AUDIO_MODES = {ambient: 'mix with speech', playback: 'playback', auto: 'automatic'};
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function unlock() {
@@ -137,6 +139,7 @@ async function rebuildAudio(quiet) {
   try { await ctx.close(); } catch (e) {}
   initAudio();
   mic = null; proc = null;
+  if (S.micReady && micStream && micLive()) connectMic();
   for (const k in liveChokes) delete liveChokes[k];
   previewVoice = null;
   unlock();
@@ -339,7 +342,7 @@ async function pumpSpeech() {
       if (ES.queue[0] !== item) continue;                // the queue changed while this was being made
       ES.queue.shift();
       if (item.dead || !b) continue;
-      if (S.capturing || S.micLoop) continue;            // never talk into the microphone
+      while (S.capturing || S.micLoop || S.preRec) await sleep(100);   // never talk into the microphone; wait, don't drop
       await new Promise(res => {
         const src = ctx.createBufferSource(); src.buffer = b; src.connect(speechBus);
         let done = false;
@@ -374,8 +377,9 @@ const msgLog = [];
 function speak(text, interrupt) {
   $('status').textContent = text;
   msgLog.push(text); if (msgLog.length > 50) msgLog.shift();
-  if (S.capturing || S.micLoop) return;          // never talk into the microphone
-  const kind = interrupt === false || gestureDepth === 0 ? 'n' : 'g';
+  const busyMic = S.capturing || S.micLoop;     // while recording, messages wait until it ends
+  const kind = busyMic || interrupt === false || gestureDepth === 0 ? 'n' : 'g';
+  if (busyMic && !useEspeak()) return;
   if (!useEspeak()) { sysSpeak(text, kind === 'g'); return; }
   if (kind === 'g') { cutIn(); if (synth) synth.cancel(); }
   const parts = (text.match(/[^.!?]+[.!?]*/g) || [text]).map(x => x.trim()).filter(Boolean);
@@ -437,7 +441,7 @@ let saveTimer = null;
 function saveState() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
-    const k = ['activeKit','bpm','bpb','bars','metro','metroVol','countIn','quant','takeId','rate','editStep','audioMode','voiceEngine','vPitch','duck','esVoice','loopOffset','wrap','verb','speechVol','uiVol','qs'];
+    const k = ['activeKit','bpm','bpb','bars','metro','metroVol','countIn','quant','takeId','rate','editStep','audioMode','voiceEngine','vPitch','duck','esVoice','loopOffset','wrap','verb','speechVol','uiVol','qs','micReady'];
     const o = {}; k.forEach(x => o[x] = S[x]);
     o.patterns = S.patterns.map(p => ({events: p.events.map(e => ({pad: e.pad, beat: e.beat, take: e.take})), takes: p.takes, kit: p.kit, bars: p.bars, on: p.on}));
     DB.put('state', o);
@@ -481,13 +485,17 @@ async function ensureMic(force) {
 }
 // The mic is only open while you hold to record. Keeping it open all the time puts
 // iOS in a recording mode that chops up speech.
-function closeMic() {
+// With "Keep microphone ready" on, the mic stays open so pad recording is instant.
+const micWarm = () => S.micReady && mic && micLive();
+function closeMic(force) {
+  if (micWarm() && !force) return;
   if (mic) try { mic.disconnect(); } catch (e) {}
   if (micStream) micStream.getTracks().forEach(t => t.stop());
   mic = null; micStream = null;
 }
 // After the mic closes, only rebuild the sound engine if it actually broke.
 async function afterMic() {
+  if (micWarm()) { unlock(); return; }
   setSession(S.audioMode);
   unlock();
   const t0 = ctx.currentTime;
@@ -502,20 +510,35 @@ function connectMic() {
     proc = ctx.createScriptProcessor(2048, 1, 1);
     proc.onaudioprocess = e => {
       const d = e.inputBuffer.getChannelData(0);
+      const t = e.target.context.currentTime - e.inputBuffer.duration;
       if (cap.on) cap.chunks.push(new Float32Array(d));
-      if (LC.on) LC.chunks.push({t: e.target.context.currentTime - e.inputBuffer.duration, d: new Float32Array(d)});
+      else if (S.micReady) {                    // keep the last 2 seconds, so a recording can start from touch-down
+        RB.push({t, d: new Float32Array(d)});
+        while (RB.length && RB[0].t < t - 2) RB.shift();
+      }
+      if (LC.on) LC.chunks.push({t, d: new Float32Array(d)});
     };
     const z = ctx.createGain(); z.gain.value = 0;
     proc.connect(z); z.connect(ctx.destination);
   }
   mic.connect(proc);
 }
-async function startPadRecord(i) {
+const RB = [];                                 // recent mic audio while the mic is ready
+async function startPadRecord(i, fromT) {
   if (cap.busy || i == null) return;
+  if (micWarm()) {                               // instant: start from the moment the finger touched down
+    S.capturing = true; cap.pad = i; cap.blobs = []; cap.rec = null;
+    const from = (fromT != null ? fromT : ctx.currentTime) - 0.03;
+    cap.chunks = RB.filter(c => c.t + c.d.length / ctx.sampleRate >= from).map(c => c.d);
+    RB.length = 0; cap.on = true;
+    if (window.MediaRecorder) { try { const mr = new MediaRecorder(micStream); mr.ondataavailable = e => { if (e.data && e.data.size) cap.blobs.push(e.data); }; mr.start(); cap.rec = mr; } catch (e) { cap.rec = null; } }
+    cap.timer = setTimeout(() => { if (S.capturing) { G.held = false; stopPadRecord(); } }, 20000);
+    render(); return;
+  }
   hush();
   cap.busy = true;
   setSession('play-and-record');
-  const ok = await ensureMic(true);
+  const ok = await ensureMic(!S.micReady);
   cap.busy = false;
   if (!ok) { await afterMic(); speak('Microphone is not available. Check that Safari is allowed to use the microphone, or load a sound from Files in the pad menu.'); return; }
   if (!G.held && !spaceDown) { closeMic(); await afterMic(); speak('Keep holding until you hear the beep.'); return; }
@@ -874,7 +897,7 @@ async function startMicLoop(target) {
   speak('Get ready.');
   await sleep(700); hush();
   setSession('play-and-record');
-  const ok = await ensureMic(true);
+  const ok = await ensureMic(!S.micReady);
   if (!ok) { await afterMic(); speak('Microphone is not available.'); return; }
   unlock();
   const sp = spb(), bar = S.bpb * sp;
@@ -966,6 +989,15 @@ function surfPad(x, y) {
   const row = clamp(Math.floor((y - r.top) / r.height * 4), 0, 3);
   return row * 2 + col;
 }
+function surfMove(e) {
+  if (SG.cmd || SG.group.length !== 2 || SG.active.size !== 2) return;
+  for (const t of e.changedTouches) { const h = SG.group.find(g => g.id === t.identifier); if (h) h.dy = t.clientY - h.y0; }
+  if (SG.group.every(h => (h.dy || 0) > 50)) {
+    SG.cmd = true;
+    const p = S.patterns[S.recPat];
+    for (const h of SG.group) { silence(h.v); if (h.ev && p) p.events = p.events.filter(x => x !== h.ev); }
+  }
+}
 function surfStart(e) {
   unlock();
   if (e.touches) { const live = new Set([...e.touches].map(t => t.identifier)); for (const id of [...SG.active]) if (!live.has(id)) SG.active.delete(id); }
@@ -974,7 +1006,7 @@ function surfStart(e) {
     SG.active.add(t.identifier);
     if (now - SG.groupT > 90) { SG.group = []; SG.groupT = now; }
     const k = surfPad(t.clientX, t.clientY), pad = S.surfaceKit * 8 + k;
-    const hit = {v: null, ev: null};
+    const hit = {v: null, ev: null, id: t.identifier, y0: t.clientY, dy: 0};
     if (S.pads[pad]) {
       hit.v = playPad(pad);
       const p = S.patterns[S.recPat];
@@ -1026,7 +1058,7 @@ function say(name, role, value, hint) {
   if (S.verb >= 2 && hint) t += '. ' + hint;
   return t;
 }
-function itemText(it) { if (!it) return ''; return say(it.l(), roleOf(it), it.v ? it.v() : '', it.h); }
+function itemText(it) { if (!it) return ''; if (it.info) return it.l(); return say(it.l(), roleOf(it), it.v ? it.v() : '', it.h); }
 function confirmThen(key, fn) {
   return () => {
     if (S.confirm === key && performance.now() < S.confirmT) { S.confirm = null; fn(); }
@@ -1203,6 +1235,8 @@ function settingsItems() {
       h: 'When on, moving past any edge jumps to the opposite edge, with a wrap sound. This works on the stage, in the kit editor, in menus and lists, and when changing pages or kits. When off, you hear an edge sound and stay put.'},
     {l: () => 'Edit step', v: () => STEPS[S.editStep].n, adj: d => { S.editStep = clamp(S.editStep + d, 0, 2); },
       h: 'How far each swipe moves a pad\'s start, end and fades in the pad edit menu.'},
+    {l: () => 'Keep microphone ready', v: () => S.micReady ? 'on' : 'off', a: () => toggleMicReady(), adj: () => toggleMicReady(),
+      h: 'On: the microphone stays open, so pad recording starts the instant your finger touches the screen, and iPhone shows its microphone dot. Off: the microphone opens only while you record, which adds a short wait and a beep.'},
     {l: () => 'Mic loop timing', v: () => Math.round(loopOffsetSec() * 1000) + ' milliseconds' + (S.loopOffset == null ? ', automatic' : ''),
       adj: d => { S.loopOffset = clamp(Math.round(loopOffsetSec() * 1000) + d * 5, -200, 500); },
       h: 'Corrects for the delay between the speaker and the microphone. If new mic loops sound late, swipe right. If early, swipe left.'},
@@ -1275,13 +1309,13 @@ function stageTap(slot) {
     toggleLoop(n);
   }
 }
-function stageHold(slot) {
+function stageHold(slot, fromT) {
   S.focus = slot; render();
   const z = zoneOf(slot), n = slot % 8;
   if (z === 0) {
     const free = S.pads.slice(n * 8, n * 8 + 8).findIndex(x => !x);
     if (free < 0) { speak('Kit ' + (n + 1) + ' is full. Double tap, then open the kit editor to re-record a pad.'); return; }
-    startPadRecord(n * 8 + free);
+    startPadRecord(n * 8 + free, fromT);
   } else if (z === 1) startPatternRecord(n);
   else if (!S.tracks[n]) startMicLoop({mode: 'new', ti: n});
   else openMenuObj(loopRecMenu(n));
@@ -1376,7 +1410,8 @@ function back() {
   if (S.menu && S.menu.parent) { S.menu = S.menu.parent; SND.close(); render(); speak(focusDesc()); }
   else if (S.menu) { S.menu = null; SND.close(); render(); speak(focusDesc()); }
   else if (S.kitEd != null) closeKitEditor();
-  else SND.edge();
+  else if (S.tab === 'settings') goTab('stage');
+  else { SND.edge(); speak('Already on the stage.'); }
 }
 function goTab(tab) {
   S.tab = tab; S.menu = null; S.kitEd = null; SND.bank(); render();
@@ -1392,6 +1427,11 @@ function whereAmI() {
   else if (S.tab === 'settings') speak('Settings. ' + curItemText() + '. ' + play);
   else if (S.kitEd != null) speak('Kit ' + (S.kitEd + 1) + ' editor, ' + kitCount(S.kitEd) + ' of 8 sounds. ' + play);
   else speak('Stage. ' + sum + ' Active kit ' + (S.activeKit + 1) + '.');
+}
+async function toggleMicReady() {
+  S.micReady = !S.micReady; saveState();
+  if (S.micReady) { const ok = await ensureMic(); if (ok) await rebuildAudio(true); else { S.micReady = false; speak('Microphone is not available.'); } }
+  else { closeMic(true); RB.length = 0; await afterMic(); }
 }
 function toggleVoice() {
   hush();
@@ -1414,19 +1454,59 @@ function quickSettings(dir) {
   }
 }
 function rateChange(d) { S.rate = clamp(round1(S.rate + d * 0.1), 0.5, 2); saveState(); speak('Speech rate ' + Math.round(S.rate * 100) + ' percent'); }
+function helpMenu() {
+  const tips = [];
+  const T = t => tips.push(t);
+  if (S.menu && S.menu.title !== 'Help') {
+    T('You are in a menu: ' + S.menu.title + '.');
+    T('Swipe up or down to move through items. Swipe left or right to change a value.');
+    T('Two-finger tap chooses the focused item. Touch and hold describes it.');
+  } else if (S.tab === 'settings') {
+    T('You are in Settings.');
+    T('Swipe up or down to move through settings. Swipe left or right to change one.');
+    T('Two-finger tap turns a setting on or off, or activates it. Touch and hold describes it.');
+  } else if (S.kitEd != null) {
+    T('You are in the kit ' + (S.kitEd + 1) + ' editor: two rows of four pads.');
+    T('Tap a pad, drag across pads, or swipe, to move focus and hear a pad.');
+    T('Two-finger tap plays the focused pad.');
+    T('Touch and hold records into the focused pad, starting the moment you touch. Lift to stop.');
+    T('Double tap opens the focused pad\'s menu: edit, load from Files, copy, paste and clear.');
+    T('Two-finger swipe left for the next kit, right for the previous kit.');
+  } else {
+    T('You are on the stage: six rows of four. Kits on the top two rows, patterns in the middle two, loops on the bottom two.');
+    T('Tap a slot, drag across slots, or swipe, to move focus and hear what is there. This never changes anything.');
+    T('Two-finger tap uses the focused slot. A kit opens its play surface. A pattern or loop turns on or off at the next bar.');
+    T('Touch and hold records into the focused slot: a kit\'s next empty pad, a pattern using the active kit, or a mic loop.');
+    T('Double tap opens the focused slot\'s menu.');
+    T('On the play surface, pads play the instant you touch them. Two-finger swipe down or three-finger tap leaves it.');
+  }
+  T('Two-finger swipe down goes back, from anywhere.');
+  T('Three-finger tap plays or stops the music.');
+  T('Three-finger swipe up or down picks a quick setting. Three-finger swipe left or right changes it.');
+  T('Two-finger swipe up tells you where you are.');
+  T('Two-finger double tap skips the current message.');
+  T('Four-finger double tap opens Settings, and again goes back to the stage.');
+  T('While recording a mic loop, tap anywhere to stop at the next bar line. Two-finger swipe down cancels it.');
+  T('To close help, two-finger swipe down.');
+  const items = tips.map(t => ({l: () => t, info: true, a: () => { speak(t); return 'quiet'; }}));
+  return {title: 'Help', idx: 0, items};
+}
 function help() {
-  let t;
-  if (S.menu || S.tab === 'settings') t = (S.menu ? 'Menu' : 'Settings') + '. Swipe up or down to move. Swipe left or right to change a value. Two-finger tap to choose. Touch and hold to hear a description.' + (S.menu ? ' Two-finger swipe down closes the menu.' : '');
-  else if (S.kitEd != null) t = 'Kit editor. Two rows of four pads. Tap a pad, drag, or swipe to move to it. Two-finger tap plays the focused pad. Touch and hold to record into the focused pad: wait for the beep, make your sound, then lift. Double tap opens the pad menu, with edit, load from Files, copy, paste and clear. Two-finger swipe left for the next kit, right for the previous kit. Two-finger swipe down goes back to the stage.';
-  else t = 'Stage. Six rows of four. Top two rows: 8 kits. Middle two rows: 8 patterns. Bottom two rows: 8 loops. Tap a slot, drag across slots, or swipe, to move focus and hear what is there. Two-finger tap uses the focused slot: a kit opens on the play surface and becomes the active kit, a pattern or loop turns on or off at the next bar. Touch and hold to record into the focused slot: a kit\'s next empty pad, a pattern using the active kit, or a mic loop. Double tap opens the focused slot\'s menu.';
-  t += ' While recording a mic loop: tap anywhere with one or two fingers to stop at the next bar line, two-finger swipe down cancels.';
-  t += ' Everywhere: three-finger tap plays or stops. Quick settings: three-finger swipe up or down picks speech rate, pitch, voice, speech volume, sound volume, verbosity, tempo or metronome, and three-finger swipe left or right changes it. Two-finger swipe up says where you are. Two-finger double tap skips the current message. Four-finger double tap opens Settings, and again returns to the Stage. Four-finger tap is help.';
-  speak(t);
+  if (S.menu && S.menu.title === 'Help') { back(); return; }     // four-finger tap again closes help
+  const m = helpMenu();
+  S.menu = Object.assign(m, {parent: S.menu}); SND.open(); render();
+  speak('Help, ' + m.items.length + ' items. Swipe down to hear each one. ' + itemText(m.items[0]));
 }
 
 // ---------------- gestures ----------------
 const G = {pts: new Map(), all: [], max: 0, t0: 0, hold: null, held: false, lastTap2: 0, tap2Timer: null, lastTap4: 0, tap4Timer: null, lastTap1: 0, tap1x: 0, tap1y: 0,
   exploring: false, moved: 0, last: -1};
+// Is the focused thing something touch and hold would record a pad into?
+function padRecFocus() {
+  if (inList() || S.micLoop || S.surface) return false;
+  if (S.kitEd != null) return true;
+  return zoneOf(S.focus) === 0 && S.pads.slice((S.focus % 8) * 8, (S.focus % 8) * 8 + 8).some(x => !x);
+}
 const posMode = () => !inList() && !S.micLoop;          // stage or kit editor: touch position matters
 function slotUnder(x, y) { return S.kitEd != null ? kitPadAt(x, y) : slotAt(x, y); }
 const holdFire = asGesture(holdFire_);
@@ -1434,8 +1514,8 @@ function holdFire_() {
   G.held = true;
   if (S.micLoop) return;
   if (inList()) { const L = curList(); const it = L && L.items[L.get()]; if (it) speak(it.h || itemText(it)); return; }
-  if (S.kitEd != null) startPadRecord(S.kitEd * 8 + S.kitFocus);   // records into the focused pad or slot
-  else stageHold(S.focus);
+  if (S.kitEd != null) startPadRecord(S.kitEd * 8 + S.kitFocus, G.downT);   // records into the focused pad or slot
+  else stageHold(S.focus, G.downT);
 }
 function holdEnd() { if (S.capturing) stopPadRecord(); }
 const explore = asGesture(explore_);
@@ -1535,13 +1615,15 @@ gl.addEventListener('touchstart', e => {
   if (G.pts.size === 0) {
     G.all = []; G.max = 0; G.held = false; G.exploring = false; G.moved = 0; G.last = -1;
     G.t0 = performance.now(); clearTimeout(G.hold); G.hold = setTimeout(holdFire, 450);
+    G.downT = ctx ? ctx.currentTime : 0;
+    if (micWarm() && padRecFocus()) { S.preRec = true; stopCurrent(); }   // keep speech out of a possible recording
   }
   for (const t of e.changedTouches) { const p = {x0: t.clientX, y0: t.clientY, x: t.clientX, y: t.clientY}; G.pts.set(t.identifier, p); G.all.push(p); }
   G.max = Math.max(G.max, G.pts.size);
   if (G.max > 1) clearTimeout(G.hold);
 }, {passive: false});
 gl.addEventListener('touchmove', e => {
-  e.preventDefault(); lastTouchEv = performance.now(); if (S.surface) return;
+  e.preventDefault(); lastTouchEv = performance.now(); if (S.surface) { surfMove(e); return; }
   for (const t of e.changedTouches) {
     const p = G.pts.get(t.identifier); if (!p) continue;
     p.x = t.clientX; p.y = t.clientY;
@@ -1562,6 +1644,7 @@ function tEnd(e) {
   for (const t of e.changedTouches) G.pts.delete(t.identifier);
   forgetLost(G.pts, e);
   if (G.pts.size) return;
+  S.preRec = false;
   clearTimeout(G.hold);
   if (G.held) { G.held = false; holdEnd(); return; }
   if (G.all.length) classify();
@@ -1657,8 +1740,8 @@ $('startBtn').addEventListener('click', async () => {
   // and start a fresh sound engine in normal playback mode.
   setSession('play-and-record');
   const micOK = await ensureMic();
-  closeMic();
-  await afterMic();
+  if (micOK && S.micReady) await rebuildAudio(true);     // fresh engine made after the mic is on
+  else { closeMic(true); await afterMic(); }
   const n = await loadAll();
   setSession(S.audioMode);
   await waitForVoice(4000);
