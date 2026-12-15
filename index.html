@@ -66,7 +66,7 @@
 'use strict';
 // Bump this with every update. On launch Loop Lab fetches a fresh copy of itself, skipping
 // Safari's cache, and reloads if the version differs, so you always get the newest one.
-const APP_VERSION = '2026-11-29a';
+const APP_VERSION = '2026-12-15a';
 document.getElementById('ver').textContent = 'Version ' + APP_VERSION;
 (async () => {
   try {
@@ -974,11 +974,13 @@ function nudgeTrack(tr, ms) {
 // ---------------- play surface: one kit's 8 pads, 4 rows of 2 ----------------
 const SG = {active: new Set(), group: [], groupT: 0, cmd: false};
 function enterSurface(kit, rec) {
-  S.surface = true; S.surfaceKit = kit; S.menu = null; SG.active.clear(); SG.cmd = false;
+  clearFwd();
+  S.surface = true; S.surfaceKit = kit; S.menu = null; SG.active.clear(); SG.cmd = false; SG.back = false;
   SND.open(); render();
   if (!rec) speak('Play surface, kit ' + (kit + 1) + '. Two columns of four pads. Three-finger tap to leave.');
 }
-function exitSurface() {
+function exitSurface(byBack) {
+  if (byBack) { fwdStack.push({surfaceKit: S.surfaceKit}); if (fwdStack.length > 20) fwdStack.shift(); }
   S.surface = false; SND.close();
   if (S.recording) stopRecording(false); else speak(focusDesc());
   render();
@@ -991,8 +993,11 @@ function surfPad(x, y) {
 }
 function surfMove(e) {
   if (SG.cmd || SG.group.length !== 2 || SG.active.size !== 2) return;
-  for (const t of e.changedTouches) { const h = SG.group.find(g => g.id === t.identifier); if (h) h.dy = t.clientY - h.y0; }
-  if (SG.group.every(h => (h.dy || 0) > 50)) {
+  for (const t of e.changedTouches) { const h = SG.group.find(g => g.id === t.identifier); if (h) { h.x = t.clientX; h.y = t.clientY; } }
+  const [a, b] = SG.group;
+  const d0 = Math.hypot(a.x0 - b.x0, a.y0 - b.y0), d1 = Math.hypot((a.x ?? a.x0) - (b.x ?? b.x0), (a.y ?? a.y0) - (b.y ?? b.y0));
+  if (d0 > 0 && d1 / d0 < 0.7 && d0 - d1 > 40) {
+    SG.back = true;
     SG.cmd = true;
     const p = S.patterns[S.recPat];
     for (const h of SG.group) { silence(h.v); if (h.ev && p) p.events = p.events.filter(x => x !== h.ev); }
@@ -1006,7 +1011,7 @@ function surfStart(e) {
     SG.active.add(t.identifier);
     if (now - SG.groupT > 90) { SG.group = []; SG.groupT = now; }
     const k = surfPad(t.clientX, t.clientY), pad = S.surfaceKit * 8 + k;
-    const hit = {v: null, ev: null, id: t.identifier, y0: t.clientY, dy: 0};
+    const hit = {v: null, ev: null, id: t.identifier, x0: t.clientX, y0: t.clientY};
     if (S.pads[pad]) {
       hit.v = playPad(pad);
       const p = S.patterns[S.recPat];
@@ -1032,7 +1037,7 @@ const surfEnd = asGesture(surfEnd_);
 function surfEnd_(e) {
   for (const t of e.changedTouches) SG.active.delete(t.identifier);
   if (e.touches && !e.touches.length) SG.active.clear();
-  if (!SG.active.size && SG.cmd) { SG.cmd = false; exitSurface(); }
+  if (!SG.active.size && SG.cmd) { SG.cmd = false; const bb = SG.back; SG.back = false; exitSurface(bb); }
 }
 function flash(k) {
   const el = document.querySelector('[data-k="' + k + '"]'); if (!el) return;
@@ -1108,8 +1113,8 @@ const STEPS = [{n: 'fine, 5 milliseconds', v: 0.005}, {n: 'medium, 20 millisecon
 const secs = v => v.toFixed(3).replace(/0+$/, '').replace(/\.$/, '') + ' seconds';
 function signed(v, unit) { return v === 0 ? 'none' : (v > 0 ? 'plus ' : 'minus ') + Math.abs(v) + ' ' + unit; }
 function panText(v) { return Math.abs(v) < 0.05 ? 'center' : Math.round(Math.abs(v) * 100) + ' percent ' + (v < 0 ? 'left' : 'right'); }
-function openSub(m) { S.menu = Object.assign(m, {parent: S.menu}); SND.open(); render(); speak(m.title + '. ' + itemText(m.items[0]) + ', 1 of ' + m.items.length); }
-function openMenuObj(m) { S.menu = m; SND.open(); render(); speak(m.title + '. ' + itemText(m.items[0]) + ', 1 of ' + m.items.length); }
+function openSub(m) { clearFwd(); S.menu = Object.assign(m, {parent: S.menu}); SND.open(); render(); speak(m.title + '. ' + itemText(m.items[0]) + ', 1 of ' + m.items.length); }
+function openMenuObj(m) { clearFwd(); S.menu = m; SND.open(); render(); speak(m.title + '. ' + itemText(m.items[0]) + ', 1 of ' + m.items.length); }
 function editMenu(i) {
   const P = () => S.pads[i], step = () => STEPS[S.editStep].v;
   const ed = fn => d => { const p = P(); if (!p) return; fn(p, d); savePad(i); };
@@ -1364,8 +1369,9 @@ function kitPadAt(x, y) {
 
 // ---- kit editor ----
 function openKitEditor(k) {
+  clearFwd();
   S.menu = null; S.kitEd = k; S.kitFocus = 0; SND.open(); render();
-  speak('Kit ' + (k + 1) + ' editor, two rows of four pads. ' + padDesc(k * 8) + '. Two-finger swipe down to go back.');
+  speak('Kit ' + (k + 1) + ' editor, two rows of four pads. ' + padDesc(k * 8) + '. Pinch in with two fingers to go back.');
 }
 function closeKitEditor() {
   const k = S.kitEd; S.kitEd = null; S.focus = k; SND.close(); render(); speak('Stage. ' + slotDesc(S.focus));
@@ -1406,14 +1412,41 @@ function listActivate() {
   const L2 = curList();
   if (res !== 'quiet' && L2) speak(itemText(L2.items[L2.get()]));
 }
+// Pinch in goes back and remembers where you were; pinch out returns there.
+// Going somewhere new (opening a menu, editor, Settings or the play surface) clears that memory.
+const fwdStack = [];
+let navInternal = false;
+const clearFwd = () => { if (!navInternal) fwdStack.length = 0; };
+function snapshot() {
+  return {tab: S.tab, kitEd: S.kitEd, kitFocus: S.kitFocus, menu: S.menu, menuIdx: S.menu ? S.menu.idx : 0,
+    settingsIdx: S.idx.settings, surfaceKit: S.surface ? S.surfaceKit : null};
+}
 function back() {
-  if (S.menu && S.menu.parent) { S.menu = S.menu.parent; SND.close(); render(); speak(focusDesc()); }
-  else if (S.menu) { S.menu = null; SND.close(); render(); speak(focusDesc()); }
-  else if (S.kitEd != null) closeKitEditor();
-  else if (S.tab === 'settings') goTab('stage');
-  else { SND.edge(); speak('Already on the stage.'); }
+  const snap = snapshot();
+  let moved = true;
+  navInternal = true;
+  try {
+    if (S.menu && S.menu.parent) { S.menu = S.menu.parent; SND.close(); render(); speak(focusDesc()); }
+    else if (S.menu) { S.menu = null; SND.close(); render(); speak(focusDesc()); }
+    else if (S.kitEd != null) closeKitEditor();
+    else if (S.tab === 'settings') goTab('stage');
+    else { moved = false; SND.edge(); speak('Already on the stage.'); }
+  } finally { navInternal = false; }
+  if (moved) { fwdStack.push(snap); if (fwdStack.length > 20) fwdStack.shift(); }
+}
+function forward() {
+  const snap = fwdStack.pop();
+  if (!snap) { SND.edge(); speak('Nothing to go forward to.'); return; }
+  navInternal = true;
+  try {
+    if (snap.surfaceKit != null) { enterSurface(snap.surfaceKit, false); return; }
+    S.tab = snap.tab; S.kitEd = snap.kitEd; S.kitFocus = snap.kitFocus; S.idx.settings = snap.settingsIdx;
+    S.menu = snap.menu; if (S.menu) S.menu.idx = snap.menuIdx;
+    SND.open(); render(); speak(focusDesc());
+  } finally { navInternal = false; }
 }
 function goTab(tab) {
+  clearFwd();
   S.tab = tab; S.menu = null; S.kitEd = null; SND.bank(); render();
   speak(tab === 'settings' ? 'Settings. ' + curItemText() : 'Stage. ' + slotDesc(S.focus));
 }
@@ -1478,21 +1511,23 @@ function helpMenu() {
     T('Two-finger tap uses the focused slot. A kit opens its play surface. A pattern or loop turns on or off at the next bar.');
     T('Touch and hold records into the focused slot: a kit\'s next empty pad, a pattern using the active kit, or a mic loop.');
     T('Double tap opens the focused slot\'s menu.');
-    T('On the play surface, pads play the instant you touch them. Two-finger swipe down or three-finger tap leaves it.');
+    T('On the play surface, pads play the instant you touch them. Pinch in with two fingers, or three-finger tap, to leave it.');
   }
-  T('Two-finger swipe down goes back, from anywhere.');
+  T('Pinch in with two fingers to go back, from anywhere.');
+  T('Pinch out with two fingers to return to where pinching in took you from.');
   T('Three-finger tap plays or stops the music.');
   T('Three-finger swipe up or down picks a quick setting. Three-finger swipe left or right changes it.');
   T('Two-finger swipe up tells you where you are.');
   T('Two-finger double tap skips the current message.');
   T('Four-finger double tap opens Settings, and again goes back to the stage.');
-  T('While recording a mic loop, tap anywhere to stop at the next bar line. Two-finger swipe down cancels it.');
-  T('To close help, two-finger swipe down.');
+  T('While recording a mic loop, tap anywhere to stop at the next bar line. Pinch in with two fingers to cancel it.');
+  T('To close help, pinch in with two fingers.');
   const items = tips.map(t => ({l: () => t, info: true, a: () => { speak(t); return 'quiet'; }}));
   return {title: 'Help', idx: 0, items};
 }
 function help() {
   if (S.menu && S.menu.title === 'Help') { back(); return; }     // four-finger tap again closes help
+  clearFwd();
   const m = helpMenu();
   S.menu = Object.assign(m, {parent: S.menu}); SND.open(); render();
   speak('Help, ' + m.items.length + ' items. Swipe down to hear each one. ' + itemText(m.items[0]));
@@ -1533,6 +1568,12 @@ function classify_() {
   for (const p of G.all) { dx += p.x - p.x0; dy += p.y - p.y0; cx += p.x0; cy += p.y0; }
   dx /= G.all.length; dy /= G.all.length; cx /= G.all.length; cy /= G.all.length;
   const d = Math.hypot(dx, dy);
+  if (n === 2 && G.all.length === 2 && dur < 1200) {
+    const [a, b] = G.all;
+    const d0 = Math.hypot(a.x0 - b.x0, a.y0 - b.y0), d1 = Math.hypot(a.x - b.x, a.y - b.y);
+    if (d0 > 0 && d1 / d0 < 0.7 && d0 - d1 > 40) { onPinch('in'); return; }
+    if (d0 > 0 && d1 / d0 > 1.4 && d1 - d0 > 40) { onPinch('out'); return; }
+  }
   if (d > 40 && dur < 900) {
     const dir = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : (dy > 0 ? 'down' : 'up');
     onSwipe(n, dir);
@@ -1567,12 +1608,16 @@ function openMenu() {
   if (S.kitEd != null) { openMenuObj(padMenu(S.kitEd * 8 + S.kitFocus)); return; }
   stageMenu(S.focus);
 }
+function onPinch(dir) {
+  if (S.micLoop) { if (dir === 'in') cancelMicLoop(true); return; }
+  if (dir === 'in') back(); else forward();
+}
 function onSwipe(n, dir) {
-  if (S.micLoop) { if (n === 2 && dir === 'down') cancelMicLoop(true); return; }
+  if (S.micLoop) return;
   if (n === 1) { if (inList()) listMove(dir); else if (S.kitEd != null) kitMove(dir); else stageMove(dir); }
   else if (n === 2) {
-    if (dir === 'down') back();
-    else if (dir === 'up') whereAmI();
+    if (dir === 'up') whereAmI();
+    else if (dir === 'down') SND.edge();
     else if (S.kitEd != null && !S.menu) changeKit(dir === 'left' ? 1 : -1);   // swipe left = next kit slides in
     else SND.edge();
   } else if (n === 3) quickSettings(dir);
@@ -1676,6 +1721,7 @@ document.addEventListener('keydown', asGesture(e => {
       else if (S.kitEd != null) startPadRecord(S.kitEd * 8 + S.kitFocus); else stageHold(S.focus); }
   }
   else if (e.key === 'Escape') back();
+  else if (e.key === 'f') forward();
   else if (e.key === 'm') openMenu();
   else if (e.key === '[' || e.key === ']') onSwipe(2, e.key === ']' ? 'left' : 'right');
   else if (e.key === 'p') onTap(3);
