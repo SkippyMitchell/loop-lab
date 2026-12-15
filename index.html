@@ -66,7 +66,7 @@
 'use strict';
 // Bump this with every update. On launch Loop Lab fetches a fresh copy of itself, skipping
 // Safari's cache, and reloads if the version differs, so you always get the newest one.
-const APP_VERSION = '2026-12-15a';
+const APP_VERSION = '2026-12-15b';
 document.getElementById('ver').textContent = 'Version ' + APP_VERSION;
 (async () => {
   try {
@@ -258,7 +258,7 @@ function sysSpeak(text, interrupt) {
   if (!synth) return;
   if (interrupt) synth.cancel();
   const u = new SpeechSynthesisUtterance(text);
-  u.rate = S.rate; u.lang = 'en-US'; if (sVoice) u.voice = sVoice;
+  u.rate = Math.min(S.rate, 10); u.lang = 'en-US'; if (sVoice) u.voice = sVoice;
   synth.speak(u);
 }
 
@@ -280,9 +280,37 @@ const useEspeak = () => S.voiceEngine === 'espeak' && ES.ready && !ES.failed && 
 const ES_VOICES = {'': 'default', m1: 'male 1', m2: 'male 2', m3: 'male 3', m4: 'male 4', m5: 'male 5', m6: 'male 6', m7: 'male 7',
   f1: 'female 1', f2: 'female 2', f3: 'female 3', f4: 'female 4', f5: 'female 5', klatt: 'Klatt 1', klatt2: 'Klatt 2', klatt3: 'Klatt 3',
   croak: 'croak', whisper: 'whisper', whisperf: 'whisper female'};
-function esArgs() { return {speed: clamp(Math.round(175 * S.rate), 80, 450), pitch: S.vPitch, amplitude: 100, wordgap: 0,
+function esArgs() { return {speed: clamp(Math.round(175 * S.rate), 80, ES_MAX_WPM), pitch: S.vPitch, amplitude: 100, wordgap: 0,
   voice: 'en/en-us' + (ES_VOICES[S.esVoice] && S.esVoice ? '+' + S.esVoice : '')}; }
-function wavToBuffer(wav) {
+// eSpeak stops getting faster at about 450 words a minute (257%). Above that, speech is
+// made at 450 and then shortened in time without changing its pitch (WSOLA).
+const ES_MAX_WPM = 450;
+const esStretch = () => Math.max(1, 175 * S.rate / ES_MAX_WPM);
+function timeCompress(x, f) {
+  const N = 512, H = N / 2, Ha = H * f, tol = 96;
+  const win = new Float32Array(N); for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / N);
+  const frames = Math.max(1, Math.floor((x.length - N - tol) / Ha));
+  const out = new Float32Array(frames * H + N);
+  let prev = 0;                                  // where the last frame was taken from
+  for (let k = 0; k < frames; k++) {
+    const nominal = Math.round(k * Ha);
+    let pos = nominal;
+    if (k > 0) {                                 // pick the nearby spot that best continues the last frame
+      const nat = prev + H; let best = -Infinity;
+      for (let d = -tol; d <= tol; d += 2) {
+        const p = nominal + d; if (p < 0 || p + N > x.length || nat + N > x.length) continue;
+        let c = 0; for (let i = 0; i < N; i += 4) c += x[p + i] * x[nat + i];
+        if (c > best) { best = c; pos = p; }
+      }
+    }
+    pos = clamp(pos, 0, x.length - N);
+    const o = k * H;
+    for (let i = 0; i < N; i++) out[o + i] += x[pos + i] * win[i];
+    prev = pos;
+  }
+  return out;
+}
+function wavToBuffer(wav, stretch) {
   const dv = new DataView(wav.buffer, wav.byteOffset, wav.byteLength);
   const sr = dv.getUint32(24, true), n = Math.floor((wav.byteLength - 44) / 2);
   if (n <= 0) return null;
@@ -292,7 +320,9 @@ function wavToBuffer(wav) {
   let e = n - 1; while (e > s && Math.abs(f[e]) < 0.01) e--;
   s = Math.max(0, s - Math.floor(0.01 * sr)); e = Math.min(n, e + Math.floor(0.05 * sr));
   if (e <= s) return null;
-  const b = ctx.createBuffer(1, e - s, sr); b.copyToChannel(f.subarray(s, e), 0);
+  let seg = f.subarray(s, e);
+  if (stretch > 1.02 && seg.length > 1200) seg = timeCompress(seg, stretch);
+  const b = ctx.createBuffer(1, seg.length, sr); b.copyToChannel(seg, 0);
   return b;
 }
 // KAM speech rules: messages queue and are never dropped; any gesture cuts in with
@@ -302,7 +332,7 @@ function asGesture(fn) { return function (...a) { gestureDepth++; try { return f
 function genSpeech(text, item) {
   const key = text + '|' + S.rate + '|' + S.vPitch + '|' + S.esVoice, c = ES.cache.get(key);
   if (c) { ES.cache.delete(key); ES.cache.set(key, c); return Promise.resolve(c); }
-  return new Promise(res => { ES.jobs.push({text, key, res, item}); runJobs(); });
+  return new Promise(res => { ES.jobs.push({text, key, res, item, stretch: esStretch()}); runJobs(); });
 }
 function runJobs() {
   if (ES.workerBusy) return;
@@ -314,7 +344,7 @@ function runJobs() {
   const done = wav => {
     if (settled) return; settled = true;
     ES.pending.delete(id); ES.workerBusy = false;
-    let b = null; try { if (wav) b = wavToBuffer(wav); } catch (e) {}
+    let b = null; try { if (wav) b = wavToBuffer(wav, j.stretch); } catch (e) {}
     if (b) { ES.cache.set(j.key, b); if (ES.cache.size > 300) ES.cache.delete(ES.cache.keys().next().value); }
     j.res(b); runJobs();
   };
@@ -1252,7 +1282,7 @@ function settingsItems() {
       adj: d => { const k = Object.keys(ES_VOICES); S.esVoice = k[clamp(k.indexOf(S.esVoice) + d, 0, k.length - 1)]; },
       h: 'Choose from 18 eSpeak voices. Swipe left or right to hear each one.'},
     {l: () => 'Voice pitch', v: () => String(S.vPitch), adj: d => { S.vPitch = clamp(S.vPitch + d * 5, 0, 99); }, h: 'eSpeak pitch, from 0 to 99.'},
-    {l: () => 'Speech rate', v: () => Math.round(S.rate * 100) + ' percent', adj: d => { S.rate = clamp(round1(S.rate + d * 0.1), 0.5, 2); },
+    {l: () => 'Speech rate', v: () => Math.round(S.rate * 100) + ' percent', adj: d => { S.rate = clamp(round1(S.rate + d * 0.1), 0.5, 4); },
       h: 'Also in quick settings: three-finger swipe up or down to pick, left or right to change.'},
     {l: () => 'Speech volume', v: () => pct(S.speechVol), adj: d => { S.speechVol = clamp(round1(S.speechVol + d * 0.1), 0.1, 2); if (speechBus) speechBus.gain.value = S.speechVol; }},
     {l: () => 'Sound volume', v: () => pct(S.uiVol), adj: d => { S.uiVol = clamp(round1(S.uiVol + d * 0.1), 0, 2); if (uiBus) uiBus.gain.value = 0.9 * S.uiVol; SND.tick(); },
@@ -1486,7 +1516,7 @@ function quickSettings(dir) {
     speak(it.v());
   }
 }
-function rateChange(d) { S.rate = clamp(round1(S.rate + d * 0.1), 0.5, 2); saveState(); speak('Speech rate ' + Math.round(S.rate * 100) + ' percent'); }
+function rateChange(d) { S.rate = clamp(round1(S.rate + d * 0.1), 0.5, 4); saveState(); speak('Speech rate ' + Math.round(S.rate * 100) + ' percent'); }
 function helpMenu() {
   const tips = [];
   const T = t => tips.push(t);
