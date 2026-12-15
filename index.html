@@ -66,7 +66,7 @@
 'use strict';
 // Bump this with every update. On launch Loop Lab fetches a fresh copy of itself, skipping
 // Safari's cache, and reloads if the version differs, so you always get the newest one.
-const APP_VERSION = '2026-12-15b';
+const APP_VERSION = '2026-12-15c';
 document.getElementById('ver').textContent = 'Version ' + APP_VERSION;
 (async () => {
   try {
@@ -1173,6 +1173,40 @@ function editMenu(i) {
     {l: () => 'Back to pad menu', a: () => { back(); return 'quiet'; }}
   ]};
 }
+// Find the real sound in a pad: loudness in 5 ms steps, grouped into bursts. A short click
+// (like a finger tapping the glass) or a quiet burst before the main sound is skipped.
+function findSound(buf) {
+  const sr = buf.sampleRate, d = buf.getChannelData(0), W = Math.max(1, Math.round(0.005 * sr)), n = Math.floor(d.length / W);
+  const env = new Float32Array(n); let peak = 0;
+  for (let w = 0; w < n; w++) { let ss = 0; for (let k = w * W; k < (w + 1) * W; k++) ss += d[k] * d[k]; env[w] = Math.sqrt(ss / W); if (env[w] > peak) peak = env[w]; }
+  if (!peak) return null;
+  const on = peak * 0.12, gap = 8;                    // 40 ms of quiet splits two bursts
+  const bursts = []; let cur = null, quiet = 0;
+  for (let w = 0; w < n; w++) {
+    if (env[w] >= on) { if (!cur) cur = {a: w, b: w, e: 0}; cur.b = w; cur.e += env[w] * env[w]; quiet = 0; }
+    else if (cur && ++quiet > gap) { bursts.push(cur); cur = null; quiet = 0; }
+  }
+  if (cur) bursts.push(cur);
+  if (!bursts.length) return null;
+  const maxE = Math.max(...bursts.map(x => x.e));
+  const main = bursts.filter(x => x.b - x.a >= 6 && x.e >= maxE * 0.15);   // at least 30 ms and not tiny
+  const first = (main.length ? main : bursts)[0];
+  let a = first.a; const floor = peak * 0.04;
+  while (a > 0 && env[a - 1] >= floor && env[a - 1] < on && first.a - a < 4) a--;   // keep a soft lead-in of up to 20 ms
+  let b = n - 1; while (b > first.b && env[b] < peak * 0.02) b--;
+  return {start: Math.max(0, a * W / sr - 0.003), end: Math.min(buf.duration, (b + 1) * W / sr + 0.02)};
+}
+function trimSilence(i) {
+  const p = S.pads[i]; if (!p) { speak('Pad is empty.'); return; }
+  const f = findSound(p.buf); if (!f) { speak('No sound found to trim to.'); return; }
+  const beforeS = p.start || 0, beforeE = padEnd(p);
+  p.start = +f.start.toFixed(3); p.end = f.end >= p.buf.duration - 0.001 ? null : +f.end.toFixed(3);
+  savePad(i); render();
+  const cutS = Math.max(0, p.start - beforeS), cutE = Math.max(0, beforeE - padEnd(p));
+  speak('Trimmed. ' + (cutS > 0.005 ? cutS.toFixed(2) + ' seconds from the start, ' : 'Nothing from the start, ') +
+    (cutE > 0.005 ? cutE.toFixed(2) + ' from the end. ' : 'nothing from the end. ') + 'Now ' + padLen(p).toFixed(2) + ' seconds.');
+  preview(i);
+}
 function padMenu(i) {
   return {title: padName(i) + ' menu', idx: 0, items: [
     {l: () => 'Play', a: () => { if (!playPad(i)) speak('Empty.'); return 'quiet'; }},
@@ -1180,6 +1214,8 @@ function padMenu(i) {
       if (!S.pads[i]) { speak('Pad is empty. Record something first.'); return 'quiet'; }
       openSub(editMenu(i)); return 'quiet'; },
       h: 'Trim, pitch, reverse, fades, pan, volume and play mode. Edits never change your original recording.'},
+    {l: () => 'Trim silence', a: () => { trimSilence(i); return 'quiet'; },
+      h: 'Finds where your sound really starts and ends, skipping the tap of your finger and any silence, and trims to that. Your original recording is kept, so Reset all edits in Edit sound undoes it.'},
     {l: () => 'Load sound from Files', a: () => { filePad = i; $('fileIn').click(); return 'quiet'; }, h: 'Opens the Files picker. VoiceOver may be needed to use the picker.'},
     {l: () => 'Copy', a: () => { if (!S.pads[i]) { speak('Pad is empty.'); return 'quiet'; } S.clip = Object.assign({}, S.pads[i]); speak('Copied.'); return 'quiet'; }},
     {l: () => 'Paste', v: () => S.clip ? (S.clip.name || 'recorded sound') : 'clipboard empty', a: () => {
@@ -1530,14 +1566,14 @@ function helpMenu() {
     T('Two-finger tap turns a setting on or off, or activates it. Touch and hold describes it.');
   } else if (S.kitEd != null) {
     T('You are in the kit ' + (S.kitEd + 1) + ' editor: two rows of four pads.');
-    T('Tap a pad, drag across pads, or swipe, to move focus and hear a pad.');
+    T('Tap a pad, or swipe, to move focus and hear a pad.');
     T('Two-finger tap plays the focused pad.');
-    T('Touch and hold records into the focused pad, starting the moment you touch. Lift to stop.');
+    T('Touch and hold records into the focused pad, starting the moment you touch. Lift to stop. For a very short sound, keep your finger down a moment after it, then use Trim silence in the pad menu.');
     T('Double tap opens the focused pad\'s menu: edit, load from Files, copy, paste and clear.');
     T('Two-finger swipe left for the next kit, right for the previous kit.');
   } else {
     T('You are on the stage: six rows of four. Kits on the top two rows, patterns in the middle two, loops on the bottom two.');
-    T('Tap a slot, drag across slots, or swipe, to move focus and hear what is there. This never changes anything.');
+    T('Tap a slot, or swipe, to move focus and hear what is there. This never changes anything.');
     T('Two-finger tap uses the focused slot. A kit opens its play surface. A pattern or loop turns on or off at the next bar.');
     T('Touch and hold records into the focused slot: a kit\'s next empty pad, a pattern using the active kit, or a mic loop.');
     T('Double tap opens the focused slot\'s menu.');
@@ -1593,7 +1629,6 @@ function explore_(x, y) {
 const classify = asGesture(classify_);
 function classify_() {
   const dur = performance.now() - G.t0, n = G.max;
-  if (G.exploring) return;                               // explore leaves focus where you lifted
   let dx = 0, dy = 0, cx = 0, cy = 0;
   for (const p of G.all) { dx += p.x - p.x0; dy += p.y - p.y0; cx += p.x0; cy += p.y0; }
   dx /= G.all.length; dy /= G.all.length; cx /= G.all.length; cy /= G.all.length;
@@ -1702,14 +1737,8 @@ gl.addEventListener('touchmove', e => {
   for (const t of e.changedTouches) {
     const p = G.pts.get(t.identifier); if (!p) continue;
     p.x = t.clientX; p.y = t.clientY;
-    const dist = Math.hypot(p.x - p.x0, p.y - p.y0);
-    if (!G.held && dist > 15) {
-      clearTimeout(G.hold);
-      if (!G.moved) G.moved = performance.now();
-      // a slow start, or a long drag, means exploring rather than swiping
-      if (G.max === 1 && posMode() && !G.exploring && (G.moved - G.t0 > 250 || performance.now() - G.t0 > 700)) G.exploring = true;
-    }
-    if (G.exploring) explore(p.x, p.y);
+    // Only a real swipe (about 40 pixels) cancels a touch and hold; a small wobble doesn't.
+    if (!G.held && Math.hypot(p.x - p.x0, p.y - p.y0) > 40) clearTimeout(G.hold);
   }
 }, {passive: false});
 function tEnd(e) {
